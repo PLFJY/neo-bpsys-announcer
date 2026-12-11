@@ -1,9 +1,12 @@
 import { AnnouncementStore, validateInput } from './announcements'
 import { ApiError, GitHubClient } from './github'
+import { turnstileConfig, verifyTurnstile } from './turnstile'
 
 interface Env {
   ADMIN_USERNAME: string
   ADMIN_PASSWORD: string
+  TURNSTILE_SITE_KEY?: string
+  TURNSTILE_SECRET_KEY?: string
   GITHUB_TOKEN: string
   GITHUB_OWNER?: string
   GITHUB_REPO?: string
@@ -71,9 +74,12 @@ async function handle(request: Request, env: Env): Promise<Response> {
     if (origin && origin !== url.origin) throw new ApiError(403, '请求来源无效。')
   }
 
+  if (path === '/api/auth/challenge' && method === 'GET') return turnstileConfig(env)
   if (path === '/api/auth/login' && method === 'POST') {
     if (!env.ADMIN_USERNAME || !env.ADMIN_PASSWORD || !env.SESSION_KV) throw new ApiError(503, '管理员登录尚未配置。')
     const value = await body(request)
+    const challenge = await verifyTurnstile(request, env, object(value) ? value.turnstileToken : undefined)
+    if (challenge) return challenge
     const username = object(value) && typeof value.username === 'string' ? value.username : ''
     const password = object(value) && typeof value.password === 'string' ? value.password : ''
     const [userMatches, passwordMatches] = await Promise.all([equalSecret(username, env.ADMIN_USERNAME), equalSecret(password, env.ADMIN_PASSWORD)])
