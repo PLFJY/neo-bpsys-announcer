@@ -166,10 +166,12 @@ export default {
 
       url.search = ''
       const cacheKey = new Request(url.toString(), { method: 'GET' })
-      const cached = await caches.default.match(cacheKey)
+      // Cloudflare extends the DOM CacheStorage interface with a default cache.
+      const cache = (caches as CacheStorage & { default: Cache }).default
+      const cached = await cache.match(cacheKey)
       if (cached) return cached
       const response = await handle(request, env)
-      if (response.ok) ctx.waitUntil(caches.default.put(cacheKey, response.clone()).catch(() => {}))
+      if (response.ok) ctx.waitUntil(cache.put(cacheKey, response.clone()).catch(() => {}))
       return response
     }
     catch (error) {
