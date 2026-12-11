@@ -14,13 +14,19 @@ interface Env {
   SESSION_KV: KVNamespace
   API_RATE_LIMITER: RateLimit
   LOGIN_RATE_LIMITER: RateLimit
+  LOGIN_ACCOUNT_RATE_LIMITER: RateLimit
 }
 
 const SESSION_SECONDS = 24 * 60 * 60
 const COOKIE = 'neo_bpsys_session'
+const LOGIN_RETRY_SECONDS = 60
 
 function json(value: unknown, status = 200, headers: HeadersInit = {}): Response {
   return Response.json(value, { status, headers: { 'Cache-Control': 'no-store', ...headers } })
+}
+
+function loginLimited(): Response {
+  return json({ error: '登录尝试过于频繁，请稍后重试。' }, 429, { 'Retry-After': String(LOGIN_RETRY_SECONDS) })
 }
 
 function cookieToken(request: Request): string | null {
@@ -65,9 +71,6 @@ async function handle(request: Request, env: Env): Promise<Response> {
   const path = url.pathname
   const method = request.method
   if (!path.startsWith('/api/')) return new Response('Not Found', { status: 404 })
-  const limiter = path === '/api/auth/login' && method === 'POST' ? env.LOGIN_RATE_LIMITER : env.API_RATE_LIMITER
-  const { success } = await limiter.limit({ key: request.headers.get('CF-Connecting-IP') || 'unknown' })
-  if (!success) return json({ error: '请求过于频繁，请稍后重试。' }, 429, { 'Retry-After': '60' })
   if (!['GET', 'POST', 'PUT', 'PATCH'].includes(method)) return json({ error: '方法不支持。' }, 405)
   if (method !== 'GET') {
     const origin = request.headers.get('Origin')
@@ -78,10 +81,16 @@ async function handle(request: Request, env: Env): Promise<Response> {
   if (path === '/api/auth/login' && method === 'POST') {
     if (!env.ADMIN_USERNAME || !env.ADMIN_PASSWORD || !env.SESSION_KV) throw new ApiError(503, '管理员登录尚未配置。')
     const value = await body(request)
-    const challenge = await verifyTurnstile(request, env, object(value) ? value.turnstileToken : undefined)
-    if (challenge) return challenge
     const username = object(value) && typeof value.username === 'string' ? value.username : ''
     const password = object(value) && typeof value.password === 'string' ? value.password : ''
+    // Count attempts before checking credentials or writing a session. Hash the
+    // normalized account key so raw usernames are not stored in limiter keys.
+    const accountDigest = await digest(username.trim().toLowerCase())
+    const accountKey = Array.from(accountDigest, byte => byte.toString(16).padStart(2, '0')).join('')
+    const accountLimit = await env.LOGIN_ACCOUNT_RATE_LIMITER.limit({ key: accountKey })
+    if (!accountLimit.success) return loginLimited()
+    const challenge = await verifyTurnstile(request, env, object(value) ? value.turnstileToken : undefined)
+    if (challenge) return challenge
     const [userMatches, passwordMatches] = await Promise.all([equalSecret(username, env.ADMIN_USERNAME), equalSecret(password, env.ADMIN_PASSWORD)])
     if (!userMatches || !passwordMatches) throw new ApiError(401, '用户名或密码错误。')
     const bytes = crypto.getRandomValues(new Uint8Array(32))
@@ -142,8 +151,27 @@ async function handle(request: Request, env: Env): Promise<Response> {
 }
 
 export default {
-  async fetch(request: Request, env: Env): Promise<Response> {
-    try { return await handle(request, env) }
+  async fetch(request: Request, env: Env, ctx: ExecutionContext): Promise<Response> {
+    try {
+      const url = new URL(request.url)
+      if (!url.pathname.startsWith('/api/')) return await handle(request, env)
+      const login = url.pathname === '/api/auth/login' && request.method === 'POST'
+      const limiter = login ? env.LOGIN_RATE_LIMITER : env.API_RATE_LIMITER
+      const { success } = await limiter.limit({ key: request.headers.get('CF-Connecting-IP') ?? 'unknown' })
+      if (!success) return login ? loginLimited() : json({ error: '请求过于频繁，请稍后重试。' }, 429, { 'Retry-After': '60' })
+
+      const cacheable = request.method === 'GET' &&
+        (url.pathname === '/api/public/v1/manifest' || /^\/api\/public\/v1\/announcements\/\d{8}-\d{3}$/.test(url.pathname))
+      if (!cacheable) return await handle(request, env)
+
+      url.search = ''
+      const cacheKey = new Request(url.toString(), { method: 'GET' })
+      const cached = await caches.default.match(cacheKey)
+      if (cached) return cached
+      const response = await handle(request, env)
+      if (response.ok) ctx.waitUntil(caches.default.put(cacheKey, response.clone()).catch(() => {}))
+      return response
+    }
     catch (error) {
       if (error instanceof ApiError) return json({ error: error.message }, error.status)
       console.error('Unexpected Worker error', error instanceof Error ? error.name : 'unknown')

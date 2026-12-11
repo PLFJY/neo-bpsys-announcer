@@ -3,7 +3,7 @@ import { Button, Dialog, DialogActions, DialogBody, DialogContent, DialogSurface
 import { ArrowRight20Regular, Eye20Regular, EyeOff20Regular, Megaphone24Regular, SignOut20Regular } from '@fluentui/react-icons'
 import AnnouncementEditor from './AnnouncementEditor'
 import AnnouncementList from './AnnouncementList'
-import { api, errorMessage, isAbort, statusOf } from './api'
+import { api, errorMessage, isAbort, RequestError, statusOf } from './api'
 import { createSession, draftKey, formPayload, isDirty, readDraft, validateForm, type AnnouncementForm, type EditorSession } from './editor-model'
 import { ThemePicker } from './theme'
 import { TurnstileChallenge } from './TurnstileChallenge'
@@ -18,6 +18,8 @@ export default function App() {
   const authRef = useRef<AuthState>('checking')
   const [authAttempt, setAuthAttempt] = useState(0)
   const [authError, setAuthError] = useState('')
+  const [loginRetryUntil, setLoginRetryUntil] = useState(0)
+  const [loginWait, setLoginWait] = useState(0)
   const [username, setUsername] = useState('')
   const [password, setPassword] = useState('')
   const [showPassword, setShowPassword] = useState(false)
@@ -36,6 +38,18 @@ export default function App() {
   const operationLock = useRef(false)
   const listRequest = useRef<{ sequence: number; controller: AbortController | null }>({ sequence: 0, controller: null })
   const [confirmation, setConfirmation] = useState<Confirmation | null>(null)
+
+  useEffect(() => {
+    if (!loginRetryUntil) return
+    const update = () => {
+      const remaining = Math.max(0, Math.ceil((loginRetryUntil - Date.now()) / 1000))
+      setLoginWait(remaining)
+      if (!remaining) setLoginRetryUntil(0)
+    }
+    update()
+    const timer = window.setInterval(update, 250)
+    return () => window.clearInterval(timer)
+  }, [loginRetryUntil])
 
   const changeAuth = useCallback((next: AuthState) => { authRef.current = next; setAuth(next) }, [])
   const expire = useCallback(() => {
@@ -118,12 +132,19 @@ export default function App() {
   }
   async function login(event: FormEvent) {
     event.preventDefault()
-    if (!username.trim() || !password || challengeToken === null || !begin('login')) return
+    if (Date.now() < loginRetryUntil || !username.trim() || !password || challengeToken === null || !begin('login')) return
     setAuthError('')
     try {
       await api('/api/auth/login', { method: 'POST', body: JSON.stringify({ username, password, turnstileToken: challengeToken }) })
+      setLoginRetryUntil(0); setLoginWait(0)
       setPassword(''); setShowPassword(false); changeAuth('signedIn')
-    } catch (reason) { setAuthError(errorMessage(reason)) }
+    } catch (reason) {
+      if (reason instanceof RequestError && reason.status === 429) {
+        const seconds = reason.retryAfter || 60
+        setLoginRetryUntil(Date.now() + seconds * 1000)
+        setLoginWait(seconds)
+      } else setAuthError(errorMessage(reason))
+    }
     finally { setChallengeToken(null); setChallengeAttempt(value => value + 1); finish() }
   }
   async function logout() {
@@ -226,8 +247,8 @@ export default function App() {
   if (auth === 'checking' || auth === 'error') return <main className="session-page"><div className="session-theme"><ThemePicker /></div><div className="session-card"><div className="brand-mark">N</div>{auth === 'checking' ? <Spinner label="正在连接公告中心…" /> : <><h1>暂时无法连接</h1><p className="muted">{authError}</p><Button type="button" appearance="primary" onClick={() => setAuthAttempt(value => value + 1)}>重新连接</Button></>}</div></main>
   if (auth === 'signedOut') return <main className="login-page">
     <section className="login-story"><div className="login-brand"><span className="brand-mark">N</span><span>neo-bpsys <small>ANNOUNCEMENT CENTER</small></span></div><div className="login-story-content"><span className="eyebrow">每一次更新，都值得被看见</span><h1>清晰传达。<br />从这里开始。</h1><p>统一管理应用公告，<br />让重要的信息准确抵达。</p><div className="story-decoration" aria-hidden="true"><div><span className="decoration-dot" /><span /><span /></div><div><span className="decoration-dot" /><span /><span /></div><div><span className="decoration-dot" /><span /><span /></div></div></div><span className="login-story-footer">neo-bpsys · 公告管理控制台</span></section>
-    <section className="login-form-panel"><div className="login-theme"><ThemePicker /></div><div className="login-card"><span className="eyebrow">管理员入口</span><h2>欢迎回来</h2><p className="muted">登录以继续管理公告。</p>{authError && <MessageBar intent="error"><MessageBarBody>{authError}</MessageBarBody></MessageBar>}{editor && isDirty(editor) && <p className="login-draft-note">当前标签页有未提交的草稿，登录后可以继续编辑。</p>}
-      <form onSubmit={login} className="login-form"><Field label="用户名" required><Input size="large" autoComplete="username" value={username} onChange={(_, data) => setUsername(data.value)} required disabled={Boolean(busy)} /></Field><Field label="密码" required><Input size="large" type={showPassword ? 'text' : 'password'} autoComplete="current-password" value={password} onChange={(_, data) => setPassword(data.value)} required disabled={Boolean(busy)} contentAfter={<Button type="button" appearance="transparent" size="small" icon={showPassword ? <EyeOff20Regular /> : <Eye20Regular />} aria-label={showPassword ? '隐藏密码' : '显示密码'} aria-pressed={showPassword} onClick={() => setShowPassword(value => !value)} />} /></Field><TurnstileChallenge key={challengeAttempt} onToken={setChallengeToken} errorLabel="人机验证暂不可用。" retryLabel="重试" /><Button size="large" appearance="primary" type="submit" icon={busy ? <Spinner size="tiny" /> : <ArrowRight20Regular />} iconPosition="after" disabled={Boolean(busy) || challengeToken === null}>{busy ? '正在登录…' : '登录公告中心'}</Button></form><p className="login-footer">仅供授权管理员使用</p></div></section>
+    <section className="login-form-panel"><div className="login-theme"><ThemePicker /></div><div className="login-card"><span className="eyebrow">管理员入口</span><h2>欢迎回来</h2><p className="muted">登录以继续管理公告。</p>{loginWait > 0 ? <MessageBar intent="warning"><MessageBarBody>登录尝试过于频繁，请在 {loginWait} 秒后重试。</MessageBarBody></MessageBar> : authError && <MessageBar intent="error"><MessageBarBody>{authError}</MessageBarBody></MessageBar>}{editor && isDirty(editor) && <p className="login-draft-note">当前标签页有未提交的草稿，登录后可以继续编辑。</p>}
+      <form onSubmit={login} className="login-form"><Field label="用户名" required><Input size="large" autoComplete="username" value={username} onChange={(_, data) => setUsername(data.value)} required disabled={Boolean(busy)} /></Field><Field label="密码" required><Input size="large" type={showPassword ? 'text' : 'password'} autoComplete="current-password" value={password} onChange={(_, data) => setPassword(data.value)} required disabled={Boolean(busy)} contentAfter={<Button type="button" appearance="transparent" size="small" icon={showPassword ? <EyeOff20Regular /> : <Eye20Regular />} aria-label={showPassword ? '隐藏密码' : '显示密码'} aria-pressed={showPassword} onClick={() => setShowPassword(value => !value)} />} /></Field><TurnstileChallenge key={challengeAttempt} onToken={setChallengeToken} errorLabel="人机验证暂不可用。" retryLabel="重试" /><Button size="large" appearance="primary" type="submit" icon={busy ? <Spinner size="tiny" /> : <ArrowRight20Regular />} iconPosition="after" disabled={Boolean(busy) || loginWait > 0 || challengeToken === null}>{busy ? '正在登录…' : '登录公告中心'}</Button></form><p className="login-footer">仅供授权管理员使用</p></div></section>
   </main>
   if (editor && editorVisible) return <><AnnouncementEditor key={editor.key} session={editor} busy={Boolean(busy)} error={editorError} draftStored={draftStored} onChange={updateForm} onBack={backToList} onSave={() => void save()} onReload={reloadEditor} onCopy={copyDraft} />{dialog}</>
   return <main className="app-shell">
