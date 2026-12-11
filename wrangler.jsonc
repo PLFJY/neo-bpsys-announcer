@@ -1,6 +1,6 @@
 {
   "$schema": "./node_modules/wrangler/config-schema.json",
-  "name": "neo-bpsys-announcer",
+  "name": "neo-bpsys-notice",
   "main": "./worker/index.ts",
   "compatibility_date": "2026-10-07",
   "keep_vars": true,
