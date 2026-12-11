@@ -9,6 +9,8 @@ interface Env {
   GITHUB_REPO?: string
   GITHUB_BRANCH?: string
   SESSION_KV: KVNamespace
+  API_RATE_LIMITER: RateLimit
+  LOGIN_RATE_LIMITER: RateLimit
 }
 
 const SESSION_SECONDS = 24 * 60 * 60
@@ -131,8 +133,27 @@ async function handle(request: Request, env: Env): Promise<Response> {
 }
 
 export default {
-  async fetch(request: Request, env: Env): Promise<Response> {
-    try { return await handle(request, env) }
+  async fetch(request: Request, env: Env, ctx: ExecutionContext): Promise<Response> {
+    try {
+      const url = new URL(request.url)
+      if (!url.pathname.startsWith('/api/')) return await handle(request, env)
+      const login = url.pathname === '/api/auth/login' && request.method === 'POST'
+      const limiter = login ? env.LOGIN_RATE_LIMITER : env.API_RATE_LIMITER
+      const { success } = await limiter.limit({ key: request.headers.get('CF-Connecting-IP') ?? 'unknown' })
+      if (!success) return json({ error: '请求过于频繁，请稍后重试。' }, 429, { 'Retry-After': '60' })
+
+      const cacheable = request.method === 'GET' &&
+        (url.pathname === '/api/public/v1/manifest' || /^\/api\/public\/v1\/announcements\/\d{8}-\d{3}$/.test(url.pathname))
+      if (!cacheable) return await handle(request, env)
+
+      url.search = ''
+      const cacheKey = new Request(url.toString(), { method: 'GET' })
+      const cached = await caches.default.match(cacheKey)
+      if (cached) return cached
+      const response = await handle(request, env)
+      if (response.ok) ctx.waitUntil(caches.default.put(cacheKey, response.clone()).catch(() => {}))
+      return response
+    }
     catch (error) {
       if (error instanceof ApiError) return json({ error: error.message }, error.status)
       console.error('Unexpected Worker error', error instanceof Error ? error.name : 'unknown')
