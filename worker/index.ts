@@ -9,6 +9,8 @@ interface Env {
   GITHUB_REPO?: string
   GITHUB_BRANCH?: string
   SESSION_KV: KVNamespace
+  API_RATE_LIMITER: RateLimit
+  LOGIN_RATE_LIMITER: RateLimit
 }
 
 const SESSION_SECONDS = 24 * 60 * 60
@@ -60,6 +62,9 @@ async function handle(request: Request, env: Env): Promise<Response> {
   const path = url.pathname
   const method = request.method
   if (!path.startsWith('/api/')) return new Response('Not Found', { status: 404 })
+  const limiter = path === '/api/auth/login' && method === 'POST' ? env.LOGIN_RATE_LIMITER : env.API_RATE_LIMITER
+  const { success } = await limiter.limit({ key: request.headers.get('CF-Connecting-IP') || 'unknown' })
+  if (!success) return json({ error: '请求过于频繁，请稍后重试。' }, 429, { 'Retry-After': '60' })
   if (!['GET', 'POST', 'PUT', 'PATCH'].includes(method)) return json({ error: '方法不支持。' }, 405)
   if (method !== 'GET') {
     const origin = request.headers.get('Origin')
