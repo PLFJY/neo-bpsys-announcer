@@ -11,13 +11,19 @@ interface Env {
   SESSION_KV: KVNamespace
   API_RATE_LIMITER: RateLimit
   LOGIN_RATE_LIMITER: RateLimit
+  LOGIN_ACCOUNT_RATE_LIMITER: RateLimit
 }
 
 const SESSION_SECONDS = 24 * 60 * 60
 const COOKIE = 'neo_bpsys_session'
+const LOGIN_RETRY_SECONDS = 60
 
 function json(value: unknown, status = 200, headers: HeadersInit = {}): Response {
   return Response.json(value, { status, headers: { 'Cache-Control': 'no-store', ...headers } })
+}
+
+function loginLimited(): Response {
+  return json({ error: '登录尝试过于频繁，请稍后重试。' }, 429, { 'Retry-After': String(LOGIN_RETRY_SECONDS) })
 }
 
 function cookieToken(request: Request): string | null {
@@ -73,6 +79,12 @@ async function handle(request: Request, env: Env): Promise<Response> {
     const value = await body(request)
     const username = object(value) && typeof value.username === 'string' ? value.username : ''
     const password = object(value) && typeof value.password === 'string' ? value.password : ''
+    // Count attempts before checking credentials or writing a session. Hash the
+    // normalized account key so raw usernames are not stored in limiter keys.
+    const accountDigest = await digest(username.trim().toLowerCase())
+    const accountKey = Array.from(accountDigest, byte => byte.toString(16).padStart(2, '0')).join('')
+    const accountLimit = await env.LOGIN_ACCOUNT_RATE_LIMITER.limit({ key: accountKey })
+    if (!accountLimit.success) return loginLimited()
     const [userMatches, passwordMatches] = await Promise.all([equalSecret(username, env.ADMIN_USERNAME), equalSecret(password, env.ADMIN_PASSWORD)])
     if (!userMatches || !passwordMatches) throw new ApiError(401, '用户名或密码错误。')
     const bytes = crypto.getRandomValues(new Uint8Array(32))
@@ -140,7 +152,7 @@ export default {
       const login = url.pathname === '/api/auth/login' && request.method === 'POST'
       const limiter = login ? env.LOGIN_RATE_LIMITER : env.API_RATE_LIMITER
       const { success } = await limiter.limit({ key: request.headers.get('CF-Connecting-IP') ?? 'unknown' })
-      if (!success) return json({ error: '请求过于频繁，请稍后重试。' }, 429, { 'Retry-After': '60' })
+      if (!success) return login ? loginLimited() : json({ error: '请求过于频繁，请稍后重试。' }, 429, { 'Retry-After': '60' })
 
       const cacheable = request.method === 'GET' &&
         (url.pathname === '/api/public/v1/manifest' || /^\/api\/public\/v1\/announcements\/\d{8}-\d{3}$/.test(url.pathname))

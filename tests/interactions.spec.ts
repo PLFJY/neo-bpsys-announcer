@@ -300,3 +300,29 @@ test('桌面预览支持安全链接和对照视图', async ({ page }) => {
   await page.getByRole('menuitemradio', { name: '深色模式' }).click()
   await page.screenshot({ animations: 'disabled', path: 'test-results/desktop-editor-dark.png', fullPage: true })
 })
+
+test('登录限流显示剩余等待时间，冷却结束后可重新登录', async ({ page }) => {
+  const state = fixture(); state.authenticated = false
+  await mockApi(page, state)
+  let attempts = 0
+  await page.route('**/api/auth/login', async route => {
+    attempts++
+    if (attempts === 1) return route.fulfill({
+      status: 429, contentType: 'application/json',
+      headers: { 'Retry-After': '2' },
+      body: JSON.stringify({ error: '登录尝试过于频繁，请稍后重试。' }),
+    })
+    state.authenticated = true
+    return route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify({ authenticated: true }) })
+  })
+  await page.getByLabel('用户名').fill('test-admin')
+  await page.getByLabel(/^密码/).fill('local-test-only')
+  const submit = page.getByRole('button', { name: '登录公告中心' })
+  await submit.click()
+  await expect(page.getByText(/请在 [12] 秒后重试/)).toBeVisible()
+  await expect(submit).toBeDisabled()
+  await expect(submit).toBeEnabled({ timeout: 5000 })
+  await submit.click()
+  await expect(page.getByRole('heading', { name: '公告管理' })).toBeVisible()
+  expect(attempts).toBe(2)
+})
