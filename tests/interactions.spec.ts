@@ -15,6 +15,7 @@ async function mockApi(page: Page, state = fixture()) {
     const method = request.method()
     const reply = (value: unknown, status = 200) => route.fulfill({ status, contentType: 'application/json', body: JSON.stringify(value) })
     if (path === '/api/auth/session') return reply(state.failSession ? { error: '服务暂时不可用。' } : { authenticated: state.authenticated }, state.failSession ? 503 : state.authenticated ? 200 : 401)
+    if (path === '/api/auth/challenge') return reply({ siteKey: null })
     if (path === '/api/auth/login') { state.authenticated = true; return reply({ authenticated: true }) }
     if (path === '/api/auth/logout') {
       if (state.failLogout) return reply({ error: '退出登录失败，请重试。' }, 502)
